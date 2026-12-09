@@ -1,0 +1,90 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="robots" content="noindex">
+  <title>Daniel K. | Engineering Portfolio</title>
+  <meta name="description" content="Engineering portfolio of Daniel K., computer science student focused on networking, API security, and systems programming.">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header class="site-header">
+    <div class="wrap">
+      <a class="brand" href="index.html">Daniel K.</a>
+      <nav aria-label="Main">
+        <a href="#projects">Projects</a>
+        <a href="#about">About</a>
+        <a href="#contact">Contact</a>
+        <a href="https://github.com/schoolworkproton">GitHub</a>
+      </nav>
+    </div>
+  </header>
+
+  <main class="wrap">
+    <section class="hero">
+      <h1>Daniel K.</h1>
+      <p class="lede">Computer science student focused on networking, API security, and systems programming.</p>
+      <ul class="links">
+        <li><a class="btn primary" href="projects/edge-policy-engine.html">Read the featured case study</a></li>
+        <li><a class="btn" href="https://github.com/schoolworkproton">GitHub</a></li>
+      </ul>
+    </section>
+
+    <section id="projects">
+      <h2>Featured project</h2>
+
+      <article class="card">
+        <h3><a href="projects/edge-policy-engine.html">Edge API Security Policy Engine</a></h3>
+        <ul class="tags">
+          <li>Java</li><li>Token-bucket rate limiting</li><li>BOLA authorization</li><li>Allowlist validation</li>
+        </ul>
+        <p>
+          A request filter that sits in front of an HTTP API and returns ALLOW or DENY with the right
+          status code. Every request goes through three checks in a fixed order: per-IP token-bucket rate
+          limiting (429), token authentication plus object-ownership checks (401/403), and a strict
+          allowlist schema for request bodies (400). Anything not explicitly allowed is denied.
+        </p>
+        <p>
+          I implemented the four policy stages in <code>EdgePolicy.java</code>. The trace driver
+          and test traces were the course scaffold. The write-up covers why the checks run in that order,
+          how the code handles malformed input, and the gaps I found when I attacked it afterward,
+          including a clock-skew case where out-of-order timestamps create free tokens.
+        </p>
+        <ul class="links">
+          <li><a class="btn primary" href="projects/edge-policy-engine.html">Case study</a></li>
+          <li><a class="btn" href="https://github.com/schoolworkproton/edge-policy-engine">Source on GitHub</a></li>
+        </ul>
+      </article>
+    </section>
+
+    <section id="about">
+      <h2>About</h2>
+      <p>
+        I'm a computer science undergraduate. My coursework this term has centered on computer networks
+        and computer organization, plus Java graphics programming with OpenGL.
+        The work I find most interesting is at boundaries: what a system should do with
+        malformed input, out-of-order events, or a caller who isn't who they say they are, and how to
+        show with tests that it actually does it.
+      </p>
+      <p>
+        I'm looking for internship opportunities in backend, networking, or security engineering.
+      </p>
+    </section>
+
+    <section id="contact">
+      <h2>Contact</h2>
+      <ul>
+        <li>GitHub: <a href="https://github.com/schoolworkproton">github.com/schoolworkproton</a></li>
+        <li>Project source: <a href="https://github.com/schoolworkproton/edge-policy-engine">github.com/schoolworkproton/edge-policy-engine</a></li>
+      </ul>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="wrap">
+      Plain HTML and CSS, hosted on GitHub Pages. Last updated December 2026.
+    </div>
+  </footer>
+</body>
+</html>
