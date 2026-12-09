@@ -1,0 +1,317 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="robots" content="noindex">
+  <title>Edge API Security Policy Engine | Daniel K.</title>
+  <meta name="description" content="Case study: a Java edge policy engine with per-IP token-bucket rate limiting, BOLA authorization, and allowlist schema validation. Design tradeoffs, verification, and limitations.">
+  <link rel="stylesheet" href="../style.css">
+</head>
+<body>
+  <header class="site-header">
+    <div class="wrap">
+      <a class="brand" href="../index.html">Daniel K.</a>
+      <nav aria-label="Main">
+        <a href="../index.html#projects">Projects</a>
+        <a href="../index.html#about">About</a>
+        <a href="../index.html#contact">Contact</a>
+        <a href="https://github.com/schoolworkproton">GitHub</a>
+      </nav>
+    </div>
+  </header>
+
+  <main class="wrap">
+    <section class="hero">
+      <p class="muted small"><a href="../index.html">Home</a> / Projects</p>
+      <h1>Edge API Security Policy Engine</h1>
+      <p class="lede">Java · Computer Networks, Project 4 · Fall 2026</p>
+      <ul class="links">
+        <li><a class="btn primary" href="https://github.com/schoolworkproton/edge-policy-engine">Source on GitHub</a></li>
+        <li><a class="btn" href="https://github.com/schoolworkproton/edge-policy-engine/blob/main/EdgePolicy.java">EdgePolicy.java (my code)</a></li>
+        <li><a class="btn" href="https://github.com/schoolworkproton/edge-policy-engine#build-and-run">Build &amp; run</a></li>
+      </ul>
+    </section>
+
+    <div class="callout">
+      <p><strong>Summary.</strong> A policy engine that decides ALLOW or DENY for every request hitting an API
+      and returns the right status code. Each request goes through a rate limiter, an authentication and
+      ownership check, and an allowlist schema validator, in that order, and anything not explicitly
+      allowed is denied. I implemented all four policy stages. It passes the five provided traces plus a
+      21-request edge-case trace I wrote afterward, and I document three real gaps I found by attacking
+      my own code.</p>
+    </div>
+
+    <nav class="toc" aria-label="On this page">
+      <ol>
+        <li><a href="#problem">The problem</a></li>
+        <li><a href="#boundary">What I built vs. what was provided</a></li>
+        <li><a href="#architecture">Architecture</a></li>
+        <li><a href="#decisions">Design decisions and tradeoffs</a></li>
+        <li><a href="#code">Code highlights</a></li>
+        <li><a href="#verification">Verification</a></li>
+        <li><a href="#clock-skew">An edge case I found: clock skew mints tokens</a></li>
+        <li><a href="#limitations">Limitations and what I'd do next</a></li>
+      </ol>
+    </nav>
+
+    <h2 id="problem">1. The problem</h2>
+    <p>
+      Public APIs are attacked in a few predictable ways: request floods, stolen or forged credentials,
+      users reading or writing <em>other users'</em> objects by changing an ID in the URL (Broken
+      Object-Level Authorization, the top item in the OWASP API Security Top 10), and malformed or
+      malicious request bodies. An edge policy engine stops these before they reach application code.
+    </p>
+    <p>
+      The engine reads a trace of timestamped requests (IP, bearer token, method, path, body) and emits
+      a decision for each one. Three things make it harder than it looks:
+    </p>
+    <ul>
+      <li><strong>Order matters.</strong> The same request can deserve a 429, 401, 403, or 400. Which one
+        it gets depends on which check runs first, and that ordering changes both cost and what an
+        attacker can learn.</li>
+      <li><strong>Every path has to default to deny.</strong> A single <code>return true</code> in the
+        wrong branch is a vulnerability. The code has to be written so that an unforeseen input falls
+        into a deny branch, not an allow branch.</li>
+      <li><strong>Rate limiting is stateful and time-based.</strong> Buckets refill continuously, so
+        correctness depends on how time is measured between requests, including when timestamps arrive
+        out of order.</li>
+    </ul>
+
+    <h2 id="boundary">2. What I built vs. what was provided</h2>
+    <div class="table-scroll">
+      <table>
+        <thead><tr><th>Component</th><th>Author</th></tr></thead>
+        <tbody>
+          <tr><td><code>allowRateLimit</code>: per-IP token bucket with lazy refill</td><td><strong>Me</strong></td></tr>
+          <tr><td><code>checkAuthAndBola</code>: token lookup, route parsing, ownership check</td><td><strong>Me</strong></td></tr>
+          <tr><td><code>validateSchema</code>: allowlist body parser and validator</td><td><strong>Me</strong></td></tr>
+          <tr><td><code>evaluate</code>: pipeline ordering and status-code mapping</td><td><strong>Me</strong></td></tr>
+          <tr><td>Class skeleton, <code>TokenInfo</code>/<code>TokenBucket</code> holders, stage specs in comments</td><td>Instructor scaffold</td></tr>
+          <tr><td><code>Main.java</code> trace parser and driver, <code>Makefile</code>, five test traces</td><td>Instructor scaffold</td></tr>
+          <tr><td><code>edge_cases.trace</code>, <code>clock_skew.trace</code></td><td>Added after submission</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p>
+      The repository's first commit is the untouched scaffold, so the next commit's diff is exactly my
+      implementation. The behavior of each stage was specified in the assignment. My work was
+      turning those specs into code that holds up against inputs the specs didn't spell out.
+    </p>
+
+    <h2 id="architecture">3. Architecture</h2>
+    <p>Every request flows through the same four steps. The first check that fails decides the response.</p>
+    <ol class="pipeline" aria-label="Request pipeline">
+      <li class="entry"><span class="stage">Request<small>ts, ip, token, method, path, body</small></span></li>
+      <li><span class="stage">1. Rate limit (per IP)<small>token bucket: refill by elapsed time, spend 1</small></span><span class="out">429 RATE_LIMIT</span></li>
+      <li><span class="stage">2. Authenticate + authorize<small>known token? route valid? caller owns the object, or is admin?</small></span><span class="out">401 / 403</span></li>
+      <li><span class="stage">3. Schema allowlist<small>method + route + exact body shape</small></span><span class="out">400 SCHEMA_INVALID</span></li>
+      <li><span class="stage">ALLOW<small>forward with authenticated user id</small></span><span class="out ok">200 OK</span></li>
+    </ol>
+    <p>
+      State is small: a map from token to <code>(userId, role)</code>, and a map from IP to
+      <code>(tokens, lastMs)</code>. There are no timers or background threads. Buckets refill lazily,
+      computed from elapsed time when the next request from that IP arrives.
+    </p>
+
+    <h2 id="decisions">4. Design decisions and tradeoffs</h2>
+
+    <h3>Rate limiting runs first, before authentication</h3>
+    <p>
+      Rate limiting is a hash lookup and some arithmetic. Authentication and schema parsing cost more.
+      Putting the limiter first means a flood is rejected at the lowest possible cost, and an attacker
+      guessing tokens is throttled exactly like anyone else. The tradeoff is that
+      <strong>denied requests still spend tokens</strong>. In <code>mixed.trace</code>, an attacker's
+      failed BOLA and schema attempts drain their own bucket, so their third request is cut off with a
+      429 before any auth work happens. That's the behavior I want, but it also means a legitimate client
+      with a bug that sends bad requests can lock itself out.
+    </p>
+
+    <h3>401 before route validation: don't reveal what exists</h3>
+    <p>
+      Authentication runs before route parsing, so an unauthenticated caller hitting
+      <code>/internal/metrics</code> gets <code>401</code>, not <code>403 UNKNOWN_ROUTE</code>.
+      Without a valid token you can't tell which routes exist.
+    </p>
+
+    <h3>Authorization falls through to deny</h3>
+    <p>
+      <code>checkAuthAndBola</code> has exactly one path to <code>"OK"</code>: the caller's
+      <code>userId</code> equals the owner segment, or the caller is an admin. Every other case,
+      including paths I didn't anticipate, reaches the final <code>return "BOLA_FORBIDDEN"</code>.
+      The function is written to list what's allowed, not what's forbidden.
+    </p>
+
+    <h3>Positive allowlist, not a blocklist</h3>
+    <p>
+      The schema validator never looks for "bad" characters like quotes or <code>&lt;script&gt;</code>.
+      It accepts only bodies that exactly match the expected shape: keys <code>item</code> and
+      <code>amount</code>, both required, no duplicates, no extras. <code>item</code> must be 1 to 32
+      characters of <code>[A-Za-z0-9_-]</code> and <code>amount</code> must be an integer from 1 to 10000.
+      An attacker can't smuggle in <code>role=admin</code> (mass assignment) or send
+      <code>item=a;item=b</code> (parameter pollution), and nobody has to predict every injection payload.
+    </p>
+
+    <h3>A Java detail that matters: <code>split(";", -1)</code></h3>
+    <p>
+      By default, <code>String.split</code> silently <em>drops trailing empty strings</em>. With a plain
+      <code>split(";")</code>, the body <code>item=book;amount=1;</code> parses as two valid pairs and is
+      accepted, even though it's malformed. Passing a limit of <code>-1</code> keeps the trailing empty
+      segment, which fails the <code>key=value</code> check and is rejected (leading and doubled
+      <code>;</code> produce empty pairs either way). I used the same <code>-1</code> limit when
+      splitting paths so the segment array always mirrors the raw path. There it's defensive rather
+      than essential: <code>/users/</code> and <code>/users//profile</code> also fail the non-empty-owner
+      check, and <code>edge_cases.trace</code> confirms all of these are rejected.
+    </p>
+
+    <h3>Lazy refill instead of a timer</h3>
+    <p>
+      A bucket refills <code>elapsed × rate</code> tokens when a request arrives, capped at capacity.
+      This needs no background thread and costs O(1) per request, and the state is just two numbers per
+      IP. The cost is that correctness now depends entirely on how <code>elapsed</code> is computed,
+      which turned out to be the weak point (see <a href="#clock-skew">section 7</a>).
+    </p>
+
+    <h2 id="code">5. Code highlights</h2>
+    <p>The rate limiter, from <a href="https://github.com/schoolworkproton/edge-policy-engine/blob/main/EdgePolicy.java"><code>EdgePolicy.java</code></a>:</p>
+<pre><code>public boolean allowRateLimit(String ip, long nowMs) {
+    TokenBucket b = buckets.get(ip); <span class="cmt">//get bucket for incoming ip</span>
+
+    if (b == null) {
+        b = new TokenBucket(bucketCapacity, nowMs); <span class="cmt">//if no bucket make bucket</span>
+        buckets.put(ip, b); <span class="cmt">//and store</span>
+    } else {
+        double elapsedSec = Math.max(0.0,
+                (nowMs - b.lastMs) / 1000.0);
+        b.tokens = Math.min(bucketCapacity,
+                b.tokens + elapsedSec * refillPerSec);
+
+        b.lastMs = nowMs;
+    }
+<span class="cmt">//if any tokens out must consume</span>
+    if (b.tokens &gt;= 1.0) {
+        b.tokens -= 1.0;
+        return true;
+    }
+
+    return false;
+}</code></pre>
+    <p>The pipeline. The order of these checks is the security design:</p>
+<pre><code>public Main.Decision evaluate(Main.Request req) {
+    <span class="cmt">// rate limiting runs 1st even for unauth requests</span>
+    if (!allowRateLimit(req.ip, req.timestampMs)) {
+        return new Main.Decision(false, 429, "RATE_LIMIT", "-");
+    }
+    String authResult = checkAuthAndBola(req.token, req.path);
+    if (authResult.equals("UNAUTHENTICATED")) {
+        return new Main.Decision(false, 401, authResult, "-");
+    }
+    if (!authResult.equals("OK")) {
+        return new Main.Decision(false, 403, authResult, "-");
+    }
+    if (!validateSchema(req.method, req.path, req.body)) {
+        return new Main.Decision(false, 400, "SCHEMA_INVALID", "-");
+    }
+    return new Main.Decision(true, 200, "OK", tokens.get(req.token).userId);
+}</code></pre>
+
+    <h2 id="verification">6. Verification</h2>
+    <p>
+      The code compiles cleanly under <code>javac -Xlint:all -Werror</code>. Each provided trace is
+      annotated with its expected outcome, and every run below matches.
+    </p>
+    <div class="table-scroll">
+      <table>
+        <thead><tr><th>Trace</th><th>What it attacks</th><th>Result</th></tr></thead>
+        <tbody>
+          <tr><td><code>clean</code></td><td>Normal traffic, admin reading another user's profile</td><td>5/5 allowed</td></tr>
+          <tr><td><code>ratelimit</code></td><td>5-request burst against capacity 3; a second IP; refill after 1.1 s</td><td>3 allowed, 2× 429; other IP unaffected; refilled request allowed</td></tr>
+          <tr><td><code>bola</code></td><td>Missing and forged tokens, cross-user read and write, unknown route</td><td>2× 401, 3× 403, admin and self-access allowed</td></tr>
+          <tr><td><code>schema</code></td><td><code>book'OR1=1</code>, negative and non-numeric amounts, extra <code>role=admin</code> key, DELETE, GET with body</td><td>6× 400, valid POST allowed</td></tr>
+          <tr><td><code>mixed</code></td><td>Failed attempts draining the attacker's own bucket</td><td>403, 400, then 429; other user allowed</td></tr>
+          <tr><td><code>edge_cases</code> (mine)</td><td>Trailing, leading, and doubled <code>;</code>, duplicate keys, int overflow, values at the 1/10000 and 32/33-char limits, empty path segments</td><td>All 15 expected denials denied; boundary values correct; 4 known gaps shown as allowed (section 8)</td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <p>The rate-limit trace shows the bucket draining and then refilling:</p>
+<pre><code>$ java Main test_tr/ratelimit.trace      <span class="cmt"># BUCKET 3 1.0</span>
+<span class="allow">ALLOW</span> req=0 ip=10.0.0.1 user=alice method=GET path=/users/alice/profile status=200
+<span class="allow">ALLOW</span> req=1 ip=10.0.0.1 user=alice method=GET path=/users/alice/profile status=200
+<span class="allow">ALLOW</span> req=2 ip=10.0.0.1 user=alice method=GET path=/users/alice/profile status=200
+<span class="deny">DENY</span> req=3 ip=10.0.0.1 method=GET path=/users/alice/profile status=429 reason=RATE_LIMIT
+<span class="deny">DENY</span> req=4 ip=10.0.0.1 method=GET path=/users/alice/profile status=429 reason=RATE_LIMIT
+<span class="allow">ALLOW</span> req=5 ip=10.0.0.2 user=bob method=GET path=/users/bob/profile status=200   <span class="cmt"># separate bucket</span>
+<span class="allow">ALLOW</span> req=6 ip=10.0.0.1 user=alice method=GET path=/users/alice/profile status=200 <span class="cmt"># +1.1 s refilled</span>
+STATS total=7 allowed=5 denied=2 rate_limited=2 auth_denied=0 schema_denied=0</code></pre>
+
+    <p>And defense in depth: an attacker's own failures lock them out:</p>
+<pre><code>$ java Main test_tr/mixed.trace          <span class="cmt"># BUCKET 2 1.0</span>
+<span class="deny">DENY</span> req=0 ip=10.0.0.9 method=GET path=/users/bob/profile status=403 reason=BOLA_FORBIDDEN
+<span class="deny">DENY</span> req=1 ip=10.0.0.9 method=POST path=/orders/alice status=400 reason=SCHEMA_INVALID
+<span class="deny">DENY</span> req=2 ip=10.0.0.9 method=GET path=/users/alice/profile status=429 reason=RATE_LIMIT
+<span class="allow">ALLOW</span> req=3 ip=10.0.0.2 user=bob method=POST path=/orders/bob status=200
+STATS total=4 allowed=1 denied=3 rate_limited=1 auth_denied=1 schema_denied=1</code></pre>
+
+    <h2 id="clock-skew">7. An edge case I found: clock skew mints tokens</h2>
+    <p>
+      After submitting, I went back and attacked my own code. The spec says to set
+      <code>lastMs = nowMs</code> on every request, and I implemented that literally. The
+      <code>Math.max(0.0, …)</code> clamp stops a late request from producing a <em>negative</em>
+      refill, but it doesn't stop the clock from moving <em>backwards</em>.
+    </p>
+    <p>
+      If requests reach the edge out of order (multiple load balancers with skewed clocks, or a retried
+      packet), an older timestamp rewinds <code>lastMs</code>. The next in-order request is then credited
+      with time that was already counted. With a bucket of capacity 1:
+    </p>
+<pre><code>$ java Main test_tr/clock_skew.trace     <span class="cmt"># BUCKET 1 1.0</span>
+<span class="allow">ALLOW</span> req=0 ip=10.0.0.1 user=alice method=GET path=/users/alice/profile status=200  <span class="cmt"># t=5000, bucket 1 -&gt; 0</span>
+<span class="deny">DENY</span> req=1 ip=10.0.0.1 method=GET path=/users/alice/profile status=429 reason=RATE_LIMIT  <span class="cmt"># t=4000 (late): lastMs rewound to 4000</span>
+<span class="allow">ALLOW</span> req=2 ip=10.0.0.1 user=alice method=GET path=/users/alice/profile status=200  <span class="cmt"># t=5000: "1 s elapsed", token minted</span>
+STATS total=3 allowed=2 denied=1 rate_limited=1 auth_denied=0 schema_denied=0</code></pre>
+    <p>
+      Two requests are allowed at the same instant from a bucket that only holds one token. An attacker
+      who can influence timestamps (or who just benefits from skew) can repeat this to exceed the
+      limit. The fix is one line: only let the clock move forward.
+    </p>
+<pre><code><span class="deny">-   b.lastMs = nowMs;</span>
+<span class="allow">+   b.lastMs = Math.max(b.lastMs, nowMs);</span></code></pre>
+    <p>
+      I left the submitted code as graded and documented the fix in the README, since the assignment
+      specified the original behavior.
+    </p>
+
+    <h2 id="limitations">8. Limitations and what I'd do next</h2>
+    <ul>
+      <li><strong>Authorization checks the raw path.</strong> <code>/users/alice/../bob/profile</code> is
+        authorized as alice's, because the owner segment is <code>alice</code>. If the backend normalizes
+        <code>..</code> or percent-encoding, that's a BOLA bypass. Next step: canonicalize the path, or
+        reject <code>.</code>, <code>..</code>, and <code>%</code> in segments, <em>before</em> the
+        ownership check. (Shown as allowed in <code>edge_cases.trace</code>.)</li>
+      <li><strong><code>Integer.parseInt</code> is looser than the allowlist intends.</strong> It accepts
+        <code>+5</code>, <code>007</code>, and even non-ASCII digits like Arabic-Indic <code>٣</code>.
+        These are still integers in range, so they're not dangerous here, but a strict allowlist should
+        match <code>[1-9][0-9]{0,4}</code> before parsing so the backend never sees a non-canonical number.</li>
+      <li><strong>The bucket map grows without bound.</strong> One entry per IP ever seen, never evicted,
+        so an attacker spraying source addresses can exhaust memory. A bucket idle for
+        <code>capacity / refillRate</code> seconds is full again, which is identical to having no bucket,
+        so it can be evicted with no change in behavior.</li>
+      <li><strong>Per-IP keying is coarse.</strong> Users behind one NAT share a bucket, and an IPv6
+        attacker can rotate addresses. A production edge would keep a per-IP limit before authentication
+        and add a per-token limit after it.</li>
+      <li><strong>Single-threaded.</strong> The read-modify-write on a <code>TokenBucket</code> races
+        under concurrency. A real deployment would need <code>ConcurrentHashMap.compute</code> or
+        per-bucket locking.</li>
+    </ul>
+
+    <p><a href="../index.html">← Back to home</a></p>
+  </main>
+
+  <footer class="site-footer">
+    <div class="wrap">
+      Daniel K. · <a href="https://github.com/schoolworkproton/edge-policy-engine">Source on GitHub</a> · Plain HTML and CSS, hosted on GitHub Pages.
+    </div>
+  </footer>
+</body>
+</html>
