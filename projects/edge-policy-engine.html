@@ -38,8 +38,8 @@
       and returns the right status code. Each request goes through a rate limiter, an authentication and
       ownership check, and an allowlist schema validator, in that order, and anything not explicitly
       allowed is denied. I implemented all four policy stages. It passes the five provided traces plus a
-      21-request edge-case trace I wrote afterward, and I document three real gaps I found by attacking
-      my own code.</p>
+      21-request edge-case trace added afterward. The write-up also covers a stale-build bug that once made
+      every request pass, and three real gaps that show up on inputs the provided traces don't cover.</p>
     </div>
 
     <nav class="toc" aria-label="On this page">
@@ -49,8 +49,8 @@
         <li><a href="#architecture">Architecture</a></li>
         <li><a href="#decisions">Design decisions and tradeoffs</a></li>
         <li><a href="#code">Code highlights</a></li>
-        <li><a href="#verification">Verification</a></li>
-        <li><a href="#clock-skew">An edge case I found: clock skew mints tokens</a></li>
+        <li><a href="#verification">Verification</a>, including <a href="#stale-build">a bug where every request passed</a></li>
+        <li><a href="#clock-skew">Beyond the spec: clock skew mints tokens</a></li>
         <li><a href="#limitations">Limitations and what I'd do next</a></li>
       </ol>
     </nav>
@@ -253,9 +253,52 @@ STATS total=7 allowed=5 denied=2 rate_limited=2 auth_denied=0 schema_denied=0</c
 <span class="allow">ALLOW</span> req=3 ip=10.0.0.2 user=bob method=POST path=/orders/bob status=200
 STATS total=4 allowed=1 denied=3 rate_limited=1 auth_denied=1 schema_denied=1</code></pre>
 
-    <h2 id="clock-skew">7. An edge case I found: clock skew mints tokens</h2>
+    <h3 id="stale-build">Debugging story: the policy engine that allowed everything</h3>
     <p>
-      After submitting, I went back and attacked my own code. The spec says to set
+      While testing the authentication stage, I ran <code>bola.trace</code> and got a result that should
+      have been impossible. All seven requests came back <strong>ALLOW</strong>: the missing token, the
+      forged token, both cross-user requests, and the request to an unknown route.
+    </p>
+<pre><code>$ java Main test_tr/bola.trace           <span class="cmt"># before: what I saw</span>
+<span class="allow">ALLOW</span> req=0 … user=- …
+<span class="cmt">…  all 7 requests ALLOW, every one with user=-  …</span>
+STATS total=7 allowed=7 denied=0 rate_limited=0 auth_denied=0 schema_denied=0</code></pre>
+    <p>
+      In hindsight, the output itself pointed to the cause. Every ALLOW line printed <code>user=-</code>,
+      but in the code I was editing, the only ALLOW path in <code>evaluate()</code> returns
+      <code>tokens.get(req.token).userId</code>, which is always a real user id. The source could never
+      print that line. <strong>The program that ran was not the program I was reading.</strong>
+    </p>
+    <p>
+      The cause was stale bytecode. I had updated <code>EdgePolicy.java</code> but kept running
+      <code>java Main</code> against <code>.class</code> files compiled from an older version. I was on
+      Windows without <code>make</code>, so I was calling <code>java</code> directly. That skipped the one
+      safeguard the scaffold provided: in the <code>Makefile</code>, <code>test</code> depends on
+      <code>all</code>, which recompiles whenever a <code>.java</code> file is newer than its
+      <code>.class</code>.
+    </p>
+    <p>
+      The fix was to chain the two steps so a test can't run against old code, then rerun every trace:
+    </p>
+<pre><code>$ javac -Xlint:all -Werror Main.java EdgePolicy.java &amp;&amp; java Main test_tr/bola.trace
+<span class="deny">DENY</span> req=0 ip=10.0.0.1 method=GET path=/users/alice/profile status=401 reason=UNAUTHENTICATED
+<span class="deny">DENY</span> req=1 ip=10.0.0.1 method=GET path=/users/alice/profile status=401 reason=UNAUTHENTICATED
+<span class="deny">DENY</span> req=2 ip=10.0.0.1 method=GET path=/users/bob/profile status=403 reason=BOLA_FORBIDDEN
+<span class="deny">DENY</span> req=3 ip=10.0.0.2 method=POST path=/orders/alice status=403 reason=BOLA_FORBIDDEN
+<span class="deny">DENY</span> req=4 ip=10.0.0.1 method=GET path=/internal/metrics status=403 reason=UNKNOWN_ROUTE
+<span class="allow">ALLOW</span> req=5 ip=10.0.0.3 user=admin method=GET path=/users/bob/profile status=200
+<span class="allow">ALLOW</span> req=6 ip=10.0.0.1 user=alice method=GET path=/users/alice/profile status=200
+STATS total=7 allowed=2 denied=5 rate_limited=0 auth_denied=5 schema_denied=0</code></pre>
+    <p>
+      The authorization logic itself was fine. This was a verification failure: stale code made correct
+      logic look broken, and the same mistake can just as easily make broken code look correct. What I
+      took from it: a test result only counts if you know which build produced it, and when output
+      contradicts the source, check the build before debugging the logic.
+    </p>
+
+    <h2 id="clock-skew">7. Beyond the spec: clock skew mints tokens</h2>
+    <p>
+      While writing this up, I tested the code against inputs the provided traces don't cover. The spec says to set
       <code>lastMs = nowMs</code> on every request, and I implemented that literally. The
       <code>Math.max(0.0, …)</code> clamp stops a late request from producing a <em>negative</em>
       refill, but it doesn't stop the clock from moving <em>backwards</em>.

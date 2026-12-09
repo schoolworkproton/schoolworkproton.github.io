@@ -49,8 +49,9 @@
         <p>
           I implemented the four policy stages in <code>EdgePolicy.java</code>. The trace driver
           and test traces were the course scaffold. The write-up covers why the checks run in that order,
-          how the code handles malformed input, and the gaps I found when I attacked it afterward,
-          including a clock-skew case where out-of-order timestamps create free tokens.
+          how the code handles malformed input, a stale-build bug that once made every request pass, and
+          gaps that show up beyond the spec, including a clock-skew case where out-of-order timestamps
+          create free tokens.
         </p>
         <ul class="links">
           <li><a class="btn primary" href="projects/edge-policy-engine.html">Case study</a></li>
